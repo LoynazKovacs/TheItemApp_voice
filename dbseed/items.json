@@ -304,7 +304,7 @@
         "audioFileId": {
           "type": "string",
           "title": "Reference audio",
-          "description": "Reference recording (a `files` row) that OmniVoice clones to create this voice. 3+ seconds of clean single-speaker speech recommended. Must be readable by the voice-backend functional user — voices created from a voice note have the file's groupIds widened automatically.",
+          "description": "Reference recording (a `files` row) that OmniVoice clones to create this voice. 3+ seconds of clean single-speaker speech recommended. Must be readable by the voice-backend functional user — voices created from a voice note get their own voice_admin-scoped copy of the note's audio automatically.",
           "x-ref": "files",
           "x-ui": {
             "control": "fileUpload",
