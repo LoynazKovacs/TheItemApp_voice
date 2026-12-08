@@ -163,7 +163,6 @@ export class VoiceMicButtonComponent implements OnDestroy {
   private vadData: Float32Array<ArrayBuffer> | null = null;
   private vadTimer: ReturnType<typeof setInterval> | null = null;
   private hfRecorder: MediaRecorder | null = null;
-  private hfChunks: BlobPart[] = [];
   private segmentActive = false;
   private voicedMs = 0;
   private lastVoiceAt = 0;
@@ -499,15 +498,20 @@ export class VoiceMicButtonComponent implements OnDestroy {
   private startSegment() {
     if (!this.hfStream) return;
     const mimeType = this.pickMime();
-    this.hfRecorder = mimeType
+    const rec = mimeType
       ? new MediaRecorder(this.hfStream, { mimeType })
       : new MediaRecorder(this.hfStream);
-    this.hfChunks = [];
-    this.hfRecorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) this.hfChunks.push(ev.data);
+    // Chunks are owned by THIS recorder. A stopped recorder still fires its
+    // final dataavailable asynchronously; with a shared buffer that trailing
+    // mid-cluster chunk landed in the NEXT segment's blob ahead of its EBML
+    // header → an unparseable webm ("Could not decode the recorded audio").
+    const chunks: BlobPart[] = [];
+    rec.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
     };
-    this.hfRecorder.onstop = () => this.finalizeSegment();
-    this.hfRecorder.start(250);
+    rec.onstop = () => this.finalizeSegment(rec, chunks);
+    this.hfRecorder = rec;
+    rec.start(250);
     this.segmentActive = true;
     this.segmentStartedAt = performance.now();
     this.voicedMs = 0;
@@ -536,10 +540,10 @@ export class VoiceMicButtonComponent implements OnDestroy {
     this.listening.set(false);
     const rec = this.hfRecorder;
     this.hfRecorder = null;
-    this.hfChunks = [];
     try {
       if (rec && rec.state === 'recording') {
         rec.onstop = null;
+        rec.ondataavailable = null;
         rec.stop();
       }
     } catch { /* noop */ }
@@ -547,11 +551,10 @@ export class VoiceMicButtonComponent implements OnDestroy {
     this.cdr.markForCheck();
   }
 
-  private async finalizeSegment() {
-    const mimeType = this.hfRecorder?.mimeType || 'audio/webm';
-    const blob = new Blob(this.hfChunks, { type: mimeType });
-    this.hfRecorder = null;
-    this.hfChunks = [];
+  private async finalizeSegment(rec: MediaRecorder, chunks: BlobPart[]) {
+    const mimeType = rec.mimeType || 'audio/webm';
+    const blob = new Blob(chunks, { type: mimeType });
+    if (this.hfRecorder === rec) this.hfRecorder = null;
     // Disarmed mid-flight — drop the result, the stream is already gone.
     if (!this.handsFree()) return;
     // Empty capture (dead/muted mic) — surface it but stay armed.
@@ -604,11 +607,11 @@ export class VoiceMicButtonComponent implements OnDestroy {
     try {
       if (this.hfRecorder && this.hfRecorder.state === 'recording') {
         this.hfRecorder.onstop = null;
+        this.hfRecorder.ondataavailable = null;
         this.hfRecorder.stop();
       }
     } catch { /* noop */ }
     this.hfRecorder = null;
-    this.hfChunks = [];
     try { void this.audioCtx?.close(); } catch { /* noop */ }
     this.audioCtx = null;
     this.analyser = null;

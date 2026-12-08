@@ -19,8 +19,10 @@ export interface SpeechRequest {
   stream?: boolean;
   /** Language hint, e.g. "English", "Spanish", … */
   language?: string;
-  /** Optional natural-language style instruction. */
+  /** Optional natural-language style instruction. Without a `voice` it designs a voice from attributes. */
   instruct?: string;
+  /** Sampling seed — pins the timbre of a designed (instruct-only) voice. */
+  seed?: number;
 }
 
 export interface TranscribeOptions {
@@ -171,6 +173,7 @@ export class OmniVoiceClient {
     if (request.voice) form.append('profile_id', request.voice);
     if (request.instruct) form.append('instruct', request.instruct);
     if (typeof request.speed === 'number') form.append('speed', String(request.speed));
+    if (typeof request.seed === 'number') form.append('seed', String(request.seed));
     return this.fetchWithTimeout('/generate', {
       method: 'POST',
       body: form,

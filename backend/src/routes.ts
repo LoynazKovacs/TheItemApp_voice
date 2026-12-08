@@ -4,7 +4,7 @@ import { CoreApiClient } from './coreApiClient.js';
 import { SeedRegistry } from './seedRegistry.js';
 import type { VoiceProfileReconciler } from './voiceProfileReconciler.js';
 import type { AppConfig } from './config.js';
-import { transcodeToWav } from './mediaTranscoder.js';
+import { canEncode, encodeWav, transcodeToWav } from './mediaTranscoder.js';
 import { PiperClient } from './piperClient.js';
 
 interface RouteDeps {
@@ -155,6 +155,22 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
     }
 
     const responseFormat = (body.response_format as SpeechRequest['response_format']) || 'mp3';
+    // Both engines emit WAV. An EXPLICIT compressed response_format is encoded
+    // with ffmpeg; without one the native WAV is returned untouched (no added
+    // latency for the live read-aloud players).
+    const encodeTo = typeof body.response_format === 'string' && canEncode(body.response_format)
+      ? body.response_format
+      : null;
+    const sendAudio = async (audio: Buffer, contentType: string) => {
+      if (encodeTo) {
+        const encoded = await encodeWav(audio, encodeTo);
+        audio = encoded.audio;
+        contentType = encoded.mime;
+      }
+      reply.header('content-type', contentType);
+      reply.header('cache-control', 'no-store');
+      return reply.send(audio);
+    };
 
     const requestedVoice = (body.voice || deps.config.defaultVoice || '').trim();
 
@@ -175,9 +191,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
           input,
           typeof body.speed === 'number' ? body.speed : 1,
         );
-        reply.header('content-type', 'audio/wav');
-        reply.header('cache-control', 'no-store');
-        return reply.send(wav);
+        return await sendAudio(wav, 'audio/wav');
       } catch (error) {
         request.log.error({ error, voice: requestedVoice }, 'Piper TTS failed');
         return reply.code(502).send({ error: 'Piper synthesis failed' });
@@ -192,6 +206,9 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
         response_format: responseFormat,
         speed: typeof body.speed === 'number' ? body.speed : 1,
         stream: Boolean(body.stream),
+        language: typeof body.language === 'string' ? body.language : undefined,
+        instruct: typeof body.instruct === 'string' ? body.instruct : undefined,
+        seed: typeof body.seed === 'number' ? body.seed : undefined,
       });
       if (!upstream.ok) {
         const errText = await upstream.text();
@@ -199,10 +216,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
         return reply.code(upstream.status).send({ error: 'TTS upstream failure', detail: errText.slice(0, 500) });
       }
       const contentType = upstream.headers.get('content-type') || mimeForFormat(responseFormat);
-      reply.header('content-type', contentType);
-      reply.header('cache-control', 'no-store');
-      const buffer = Buffer.from(await upstream.arrayBuffer());
-      return reply.send(buffer);
+      return await sendAudio(Buffer.from(await upstream.arrayBuffer()), contentType);
     } catch (error) {
       request.log.error({ error }, 'TTS request failed');
       return reply.code(502).send({ error: 'TTS upstream unreachable' });
@@ -462,10 +476,9 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
   // Backs the "Create voice" row-button on the voice_notes data model. Does
   // three things atomically-ish:
   //   1. Reads the voice_notes row.
-  //   2. Widens the underlying file's `groupIds` so the voice-backend
-  //      functional user can read it (uploadDirect leaves groupIds=[] which
-  //      blocks the reconciler at the row-security layer). Patched under the
-  //      caller's auth — they own the file, so they can edit it.
+  //   2. Copies the note's audio (read as the caller — it is their private
+  //      upload) into a catalog file owned by the voice-backend and scoped to
+  //      voice_admin, so the reconciler can read it.
   //   3. Creates a voice_voices row with derived `displayName`/`key`/`refText`
   //      /`language`/`audioFileId` and kicks the reconciler to provision the
   //      OmniVoice profile.
@@ -478,8 +491,8 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
 
     try {
       // Forward caller auth: needed for owner row-security on voice_notes
-      // (behavior.security userField=createdByUserId) and for the file-row
-      // groupIds patch that follows.
+      // (behavior.security userField=createdByUserId) and for reading the
+      // caller's private audio upload.
       const authorization = authorizationHeader(request.headers.authorization);
       const cookie = cookieHeader(request.headers.cookie);
 
@@ -495,19 +508,15 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
         return reply.code(422).send({ error: 'Voice note has no transcript — required as the reference text' });
       }
 
-      // Read current groupIds first so we add (rather than replace) ours.
-      const fileMeta = await deps.coreApi.getFileMeta(audioFileId);
-      const existingGroupIds = Array.isArray(fileMeta?.groupIds) ? fileMeta.groupIds : [];
-      if (!existingGroupIds.includes(VOICE_BACKEND_GROUP_ID)) {
-        const widened = [...existingGroupIds, VOICE_BACKEND_GROUP_ID];
-        try {
-          await deps.coreApi.patchFileGroupIds(audioFileId, widened, authorization, cookie);
-        } catch (err) {
-          request.log.warn({ err, audioFileId }, 'Failed to widen file groupIds (proceeding anyway)');
-        }
-      }
+      // The catalog keeps its OWN copy of the reference audio, owned by the
+      // voice-backend and scoped to voice_admin, so the reconciler can read it.
+      // (Widening the user's private upload in place is impossible for anyone
+      // outside voice_admin: core only lets a caller stamp groups it holds.)
+      const original = await deps.coreApi.downloadFileAsUser(audioFileId, authorization, cookie);
+      const noteTitle = (typeof note.title === 'string' && note.title.trim()) || `Voice ${noteId.slice(-6)}`;
+      const copy = await deps.coreApi.uploadCatalogFile(original, [VOICE_BACKEND_GROUP_ID], `${noteTitle} (voice reference)`);
 
-      const title = (typeof note.title === 'string' && note.title.trim()) || `Voice ${noteId.slice(-6)}`;
+      const title = noteTitle;
       const slug = slugify(title) || `voice-${noteId.slice(-6)}`;
       const key = `${slug}-${noteId.slice(-6)}`;
       const language = typeof note.language === 'string' && note.language.trim()
@@ -517,7 +526,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
       const created = await deps.coreApi.createVoiceVoice({
         key,
         displayName: title,
-        audioFileId,
+        audioFileId: copy._id,
         refText: transcript,
         language,
         enabled: true,

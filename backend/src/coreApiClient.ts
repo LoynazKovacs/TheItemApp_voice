@@ -4,7 +4,7 @@
  * Thin adapter over the shared backend SDK's `CoreApiClient` + `verifyUser`
  * helper. It preserves this app's conventions so NO call-sites change:
  *  - the app's method names + signatures (`listVoiceVoices` / `patchVoiceVoice`
- *    / `getVoiceNote` / `getFileMeta` / `createVoiceVoice` etc.) used by the
+ *    / `getVoiceNote` / `uploadCatalogFile` / `createVoiceVoice` etc.) used by the
  *    routes and the voice-profile reconciler;
  *  - `$set`-wrapped updates (the platform validates bare-body patches poorly —
  *    see project memory);
@@ -16,7 +16,7 @@
  *  - `hasApiKey` (→ SDK `isReady`) gating the reconciler sweep.
  *
  * User-attributed writes/uploads (`createVoiceNote`, `uploadFile`,
- * `patchFileGroupIds`) forward the END USER's `Authorization`/`Cookie` (so the
+ * `downloadFileAsUser`) forward the END USER's `Authorization`/`Cookie` (so the
  * file/note is owned by / editable by the caller, per files RBAC) WHILE still
  * carrying the functional `x-api-key` + skip-webhooks header. This is exactly
  * the SDK's `asUser({ authorization, cookie }, { keepApiKey: true })` scoped
@@ -61,13 +61,6 @@ export interface VoiceVoiceRow {
   language?: string;
   enabled?: boolean;
   [k: string]: unknown;
-}
-
-export interface FileMeta {
-  _id: string;
-  originalName?: string;
-  mimeType?: string;
-  groupIds?: string[];
 }
 
 export interface VoiceNoteRow {
@@ -162,32 +155,32 @@ export class CoreApiClient {
     return this.sdk.get<VoiceNoteRow>('voice_notes', id);
   }
 
-  /** Fetch a single files row by id (metadata only — no bytes). */
-  async getFileMeta(id: string): Promise<FileMeta | null> {
-    return this.sdk.get<FileMeta>('files', id);
+  /** Read a file's bytes as the calling user (their private uploads are only readable by them). */
+  async downloadFileAsUser(fileId: string, authorization?: string, cookie?: string): Promise<FileBlob> {
+    const file = await this.sdk.asUser({ authorization, cookie }, { keepApiKey: true }).downloadFile(fileId);
+    if (!file) {
+      throw new CoreApiError('GET', `${this.baseUrl}/api/files/${encodeURIComponent(fileId)}/content`, 404, 'File content not found');
+    }
+    const mimeType = (file.contentType ?? '').trim() || 'application/octet-stream';
+    const filename = (file.filename ?? '').trim() || `${fileId}.bin`;
+    return { bytes: file.data, mimeType, filename };
   }
 
   /**
-   * Patch a files row's groupIds via `$set`. Used by `/api/voice-from-note` to
-   * widen scope so the voice-backend functional user can read the reference WAV
-   * (files RBAC = ownerId match OR groupIds intersection).
-   *
-   * Pass the user's `authorization`/`cookie` from the original request: the
-   * file was uploaded via `uploadDirect` so its row-security has groupIds=[]
-   * and only the owner can edit it. The voice-backend's functional user is
-   * NOT the owner — but the calling user is, so we proxy the patch under
-   * their credentials via `asUser(..., { keepApiKey: true })` (forwards the
-   * user's creds AND the functional key + skip-webhooks header).
+   * Upload a file owned by the voice-backend functional user and scoped to
+   * `groupIds`. Used for catalog reference audio: core only lets a caller stamp
+   * groups it belongs to, so an ordinary user cannot widen their own upload to
+   * voice_admin — the catalog keeps its own copy instead.
    */
-  async patchFileGroupIds(
-    fileId: string,
-    groupIds: string[],
-    authorization?: string,
-    cookie?: string,
-  ): Promise<void> {
-    await this.sdk
-      .asUser({ authorization, cookie }, { keepApiKey: true })
-      .update('files', fileId, { $set: { groupIds } });
+  async uploadCatalogFile(blob: FileBlob, groupIds: string[], title?: string): Promise<{ _id: string }> {
+    return this.sdk.uploadFile(blob.bytes, {
+      filename: blob.filename,
+      mimeType: blob.mimeType,
+      kind: 'file',
+      visibility: 'groups',
+      groupIds,
+      ...(title ? { title } : {}),
+    });
   }
 
   /**

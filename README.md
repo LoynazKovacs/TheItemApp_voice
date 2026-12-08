@@ -109,7 +109,7 @@ All endpoints are auth-gated (core token/cookie) except the health checks:
 | `GET  /api/health`             | Liveness check for the proxy itself.                                                      |
 | `GET  /api/upstreams/health`   | OmniVoice reachability (with back-compat `tts`/`stt` aliases).                             |
 | `GET  /api/voices`             | List OmniVoice voices.                                                                     |
-| `POST /api/tts`                | Text → speech. A `voice` of `piper:<model>` is synthesised locally by Piper (`audio/wav`); anything else is forwarded to OmniVoice. `response_format` defaults to mp3, but both engines emit WAV — the audio bytes (`audio/wav`) are returned as-is. |
+| `POST /api/tts`                | Text → speech. A `voice` of `piper:<model>` is synthesised locally by Piper; anything else is forwarded to OmniVoice (`language`, `instruct`, `seed` pass through — `instruct` without a `voice` designs a voice from attributes like `male, elderly, very low pitch, british accent`, `seed` pins its timbre). Both engines emit WAV: without an explicit `response_format` the WAV is returned as-is; an explicit `mp3` / `opus` (ogg) / `aac` / `flac` is encoded with ffmpeg. |
 | `POST /api/stt`                | Multipart audio → transcript. Transcodes to 24 kHz mono WAV via ffmpeg first.             |
 | `POST /api/import-media`       | One file (audio or video) → ffmpeg → STT → upload WAV to core → create a `voice_notes` row. |
 | `POST /api/voice-from-note/:noteId` | Turn a voice note into a `voice_voices` row and kick the reconciler to provision it. |
